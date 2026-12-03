@@ -615,7 +615,7 @@ def get_pt_coords(pt):
     )[0]
     return pd.read_csv(coords_path, index_col=0)
 
-def get_data_from_bids(root,subject,task_key,run=None,return_path=False,verbose=0):
+def get_data_from_bids(root,subject,task_key,run=None,return_path=False,verbose=0,session='clinical01'):
     # setting subject
     all_subjects = mne_bids.get_entity_vals(root,'subject')
     ignore_subjects = [s for s in all_subjects if s != subject]
@@ -631,7 +631,7 @@ def get_data_from_bids(root,subject,task_key,run=None,return_path=False,verbose=
                                     ignore_tasks = ignore_tasks,
                                     ignore_subjects=ignore_subjects)[0]
     
-    bidspath = BIDSPath(root=root,subject=subject,task=task,run=run,session='clinical01')
+    bidspath = BIDSPath(root=root,subject=subject,task=task,run=run,session=session)
     data_raw = read_raw_bids(bidspath,verbose=verbose)
     data_df = data_raw.to_data_frame()
     fs = 1/data_df.time.diff().mode().item()

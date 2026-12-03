@@ -2,11 +2,10 @@
 """
 WAVENET validation analysis script.
 
-Evaluates WAVENET model performance on split 2 seizures from HUP patients that are not stim-induced.
+Evaluates WAVENET on the spontaneous seizures in the released dataset.
 Generates ROC and PRC curves for onset and spread probability distributions, and calculates agreement metrics with consensus annotations.
 """
 # File system imports
-import sys
 import os
 import glob
 import json
@@ -17,11 +16,10 @@ import numpy as np
 import pandas as pd
 from tqdm import tqdm
 import scipy as sc
-import scipy.ndimage
 
 # Sklearn imports
 from sklearn.metrics import (
-    matthews_corrcoef, 
+    cohen_kappa_score,
     roc_auc_score, 
     roc_curve, 
     precision_recall_curve,
@@ -35,16 +33,7 @@ import seaborn as sns
 # Statistical modeling
 import statsmodels.formula.api as smf
 
-# Get the project root for DynaSD
-script_dir = os.path.dirname(os.path.abspath(__file__))
-dynasd_root = os.path.join(script_dir, '..', '..', 'DynaSD')
-
-if dynasd_root not in sys.path:
-    sys.path.insert(0, dynasd_root)
-
-# WVNT is imported lazily inside load_or_generate_wavenet_probabilities so that the
-# validation runs from precomputed probability files without requiring DynaSD to be installed.
-from config import Config
+from config import DataConfig
 from utils import (
     clean_labels, 
     preprocess_for_detection, 
@@ -52,16 +41,20 @@ from utils import (
 )
 
 # Get paths from config 
-datapath, prodatapath, figpath, metapath, repopath = Config.deal(['datapath','prodatapath','figpath','metapath','repopath'])
+datapath, prodatapath, figpath, repopath = DataConfig.deal(['datapath','prodatapath','figpath','repopath'])
 
 # Hardcoded threshold for WAVENET predictions
-WAVENET_THRESHOLD = 0.69  # Change this value as needed
+WAVENET_THRESHOLD = 0.69  # taken from DOI:10.1002/ana.78203
 
 # Overwrite flag - set to True to regenerate probability files
 OVERWRITE = False
 
 # Spread time offset (in seconds) from onset
-SPREAD_TIME_OFFSET = 3.0  # 3 seconds after onset
+SPREAD_TIME_OFFSET = 10.0  # seconds after consensus onset (matches the UEO+10 s spread annotation)
+
+# Released clips start BUFFER s before the approximate onset; the first BASELINE s are used for scaling
+BUFFER = 120
+BASELINE = 60
 
 
 def load_or_generate_wavenet_probabilities(patient, onset_run, onset_labels, montage='bipolar', overwrite=False):
@@ -103,19 +96,19 @@ def load_or_generate_wavenet_probabilities(patient, onset_run, onset_labels, mon
     print(f"Generating WAVENET probabilities for {patient} {onset_run}...")
 
     # Lazy import: only needed when regenerating probabilities (requires DynaSD)
-    from DynaSD.WAVENET import WVNT
+    from dynasd import WVNT
     
     # Load seizure recording
     seizure, fs_raw, _, _, task, run = get_data_from_bids(
-        ospj(datapath, "BIDS"), patient, onset_run, return_path=True, verbose=0
+        ospj(datapath, "DATA"), patient, f"ictal{onset_run}", session="postimplant", return_path=True, verbose=0
     )
     
     # Clean labels
     seizure.columns = clean_labels(seizure.columns, patient)
     
-    # Initial mask from first 60s
+    # Initial channel mask from the baseline
     _, _, channel_mask = preprocess_for_detection(
-        seizure.iloc[: 120 * fs_raw, :],
+        seizure.iloc[: BASELINE * fs_raw, :],
         fs_raw,
         montage,
         target=128,  # WAVENET uses 128 Hz
@@ -134,15 +127,15 @@ def load_or_generate_wavenet_probabilities(patient, onset_run, onset_labels, mon
     )
     
     # Remove artifact channels
-    art_channel_mask = seizure_pre.loc[180*fs:,:].abs().max() <= (np.median(seizure_pre.loc[180*fs:,:].abs().max())*50)
+    art_channel_mask = seizure_pre.loc[BUFFER*fs:,:].abs().max() <= (np.median(seizure_pre.loc[BUFFER*fs:,:].abs().max())*50)
     seizure_nart = seizure_pre.loc[:,art_channel_mask]
     
     if len(seizure_nart.columns) == 0:
         raise ValueError(f"No channels kept for {patient} {onset_run}")
     
     # Initialize and fit WAVENET model
-    model = WVNT(fs=fs, w_size=1, w_stride=0.5, model_path='', verbose=False, batch_size=512)
-    model.fit(seizure_nart.iloc[: fs * 120])
+    model = WVNT(fs=fs, w_size=1, w_stride=0.5, model_path=None, verbose=False, batch_size=512)
+    model.fit(seizure_nart.iloc[: fs * BASELINE])
     
     # Generate probabilities
     sz_prob = model(seizure_nart)
@@ -150,6 +143,7 @@ def load_or_generate_wavenet_probabilities(patient, onset_run, onset_labels, mon
     
     # Save probability file
     os.makedirs(prob_dir, exist_ok=True)
+    sz_prob = sz_prob.reset_index(drop=True)
     sz_prob_df = pd.concat((sz_prob, pd.Series(sz_prob_times, name='time')), axis=1)
     out_path = ospj(prob_dir, f"{patient}_task-ictal{onset_run}_run-{run}_mdl-WVNT_sz_prob.pkl")
     sz_prob_df.to_pickle(out_path)
@@ -167,7 +161,7 @@ def calculate_inter_rater_reliability(annotators, all_labels):
     phi_values = []
     for i in range(n_annotators):
         for j in range(i + 1, n_annotators):
-            phi = matthews_corrcoef(annotators[i], annotators[j])
+            phi = cohen_kappa_score(annotators[i], annotators[j])
             if not np.isnan(phi):
                 phi_values.append(phi)
     
@@ -183,14 +177,14 @@ def wideform_preds(element, all_labels):
     return np.array([label in element_set for label in all_labels])
 
 
-def calculate_phi(pred_labels, true_bool, all_labels):
-    """Calculate Matthews Correlation Coefficient (Phi)"""
+def calculate_k(pred_labels, true_bool, all_labels):
+    """Calculate Cohen's Kappa"""
     pred_bool = wideform_preds(pred_labels, all_labels)
     
     if len(pred_bool) == 0 or len(true_bool) == 0:
         return np.nan
     
-    return matthews_corrcoef(true_bool, pred_bool)
+    return cohen_kappa_score(true_bool, pred_bool)
 
 
 def calculate_confidence_intervals(curves, x_common):
@@ -234,21 +228,11 @@ def calculate_confidence_intervals(curves, x_common):
 def main():
     """Main validation analysis pipeline for WAVENET model"""
     
-    print("Loading metadata and annotations...")
-    
-    # Load seizure metadata - filter for split 2, HUP patients, not stim-induced
-    seizures_df = pd.read_csv(ospj(metapath, "metadata_v7_BIDS.csv"))
-    seizures_df = seizures_df[
-        (seizures_df.split == 2) & 
-        # (seizures_df.Patient.str.contains('HUP', na=False)) & 
-        (seizures_df.stim == 0)
-    ]
-    
-    print(f"Found {len(seizures_df)} test seizures")
-    
-    # Load clinical annotations
+    print("Loading annotations...")
+
     annotations_df = pd.read_pickle(ospj(repopath, "PROCESSED_DATA", "dataset_consensus.pkl"))
     annotations_df = annotations_df[annotations_df.stim == 0]
+    print(f"Found {len(annotations_df)} spontaneous seizures")
     
     # Storage for results
     # Onset metrics
@@ -277,25 +261,17 @@ def main():
     all_seizure_ids = []
     
     # Process each seizure
-    pbar = tqdm(seizures_df.iterrows(), total=len(seizures_df))
-    for _, row in pbar:
-        patient = row.Patient
-        onset_run = str(int(row.onset))
-        approx_onset = row.onset
+    pbar = tqdm(annotations_df.iterrows(), total=len(annotations_df))
+    for _, annot_row in pbar:
+        patient = annot_row['patient']
+        approx_onset = float(annot_row['approximate_onset'])
+        onset_run = str(int(approx_onset))
         pbar.set_description(f"Patient: {patient} | Seizure: {onset_run}")
-        
-        # Get clinical annotations
-        annot_matches = annotations_df[
-            (annotations_df['patient'] == patient) & 
-            (np.abs(annotations_df['approximate_onset'].astype(float) - approx_onset) < 360)
-        ]
-        
-        if len(annot_matches) == 0:
-            print(f"No annotations found for {patient} {onset_run}")
-            continue
-        
-        annot_row = annot_matches.iloc[0]
+
         consensus_time = annot_row['ueo_time_consensus']
+        if float(annot_row['offset']) - consensus_time < SPREAD_TIME_OFFSET:
+            print(f"Skipping {patient} {onset_run}: seizure shorter than the spread window")
+            continue
         all_chs = annot_row['all_chs']
         ueo_consensus = annot_row['ueo_consensus']
         ueo_annotators = annot_row['ueo']
@@ -330,13 +306,15 @@ def main():
             
             # Calculate temporal alignment
             time_diff = consensus_time - approx_onset
-            onset_idx = int(np.argmin(np.abs((sz_prob_times - 180) + time_diff)))
+            # Clip time 0 = approximate onset - BUFFER s
+            onset_idx = int(np.argmin(np.abs((sz_prob_times - BUFFER) - time_diff)))
             
             # Calculate spread index (offset by SPREAD_TIME_OFFSET seconds)
-            spread_idx = int(np.argmin(np.abs((sz_prob_times - 180) + time_diff + SPREAD_TIME_OFFSET)))
+            spread_idx = int(np.argmin(np.abs((sz_prob_times - BUFFER) - time_diff - SPREAD_TIME_OFFSET)))
             
             # Ensure spread_idx is after onset_idx and within bounds
             if spread_idx <= onset_idx:
+                print(f"WARNING: spread window fallback used for {patient} {onset_run}")
                 spread_idx = min(onset_idx + 10, len(sz_prob_times) - 1)
             if spread_idx >= len(sz_prob_times):
                 spread_idx = len(sz_prob_times) - 1
@@ -352,8 +330,9 @@ def main():
                 spread_labels_set = set(spread_labels)
                 spread_mask = np.array([ch in spread_labels_set for ch in prob_chs])
             else:
-                # If no spread labels, use onset mask (for evaluation purposes)
-                spread_mask = onset_mask.copy()
+                # If no spread labels, skip
+                print(f"Skipping {patient} {onset_run}: no spread channel annotations available")
+                continue
             
             if len(np.unique(onset_mask)) < 2:
                 print(f"Skipping {patient} {onset_run}: insufficient positive/negative channels")
@@ -371,7 +350,7 @@ def main():
             all_onset_roc_data.append((fpr_onset, tpr_onset))
             all_combined_roc_data.append((fpr_onset, tpr_onset))
             
-            fpr_spread, tpr_spread, _ = roc_curve(onset_mask, spread_probs)
+            fpr_spread, tpr_spread, _ = roc_curve(spread_mask, spread_probs)
             all_spread_roc_data.append((fpr_spread, tpr_spread))
             all_combined_roc_data.append((fpr_spread, tpr_spread))
             
@@ -380,7 +359,7 @@ def main():
             all_onset_prc_data.append((recall_onset, precision_onset))
             all_combined_prc_data.append((recall_onset, precision_onset))
             
-            precision_spread, recall_spread, _ = precision_recall_curve(onset_mask, spread_probs)
+            precision_spread, recall_spread, _ = precision_recall_curve(spread_mask, spread_probs)
             all_spread_prc_data.append((recall_spread, precision_spread))
             all_combined_prc_data.append((recall_spread, precision_spread))
             
@@ -392,7 +371,7 @@ def main():
                 all_onset_aucs.append(np.nan)
             
             try:
-                spread_auc = roc_auc_score(onset_mask, spread_probs)
+                spread_auc = roc_auc_score(spread_mask, spread_probs)
                 all_spread_aucs.append(spread_auc)
             except:
                 all_spread_aucs.append(np.nan)
@@ -413,12 +392,12 @@ def main():
             # Calculate kappa at hardcoded threshold for onset
             threshold = WAVENET_THRESHOLD
             predicted_chs_onset = prob_chs[onset_probs > threshold]
-            onset_kappa = calculate_phi(predicted_chs_onset, onset_mask, prob_chs)
+            onset_kappa = calculate_k(predicted_chs_onset, onset_mask, prob_chs)
             all_onset_kappas.append(onset_kappa)
             
             # Calculate kappa at hardcoded threshold for spread
             predicted_chs_spread = prob_chs[spread_probs > threshold]
-            spread_kappa = calculate_phi(predicted_chs_spread, spread_mask, prob_chs)
+            spread_kappa = calculate_k(predicted_chs_spread, spread_mask, prob_chs)
             all_spread_kappas.append(spread_kappa)
             
             # Store patient and seizure ID for LME analysis (only if we successfully calculated kappas)
